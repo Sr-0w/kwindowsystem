@@ -154,8 +154,10 @@ public:
 class BackgroundEffect : public QtWayland::ext_background_effect_surface_v1
 {
 public:
-    BackgroundEffect(struct ::ext_background_effect_surface_v1 *object)
+    BackgroundEffect(struct ::ext_background_effect_surface_v1 *object, wl_surface *surface)
         : QtWayland::ext_background_effect_surface_v1(object)
+        , m_surface(surface)
+        , m_surfaceId(wl_proxy_get_id(reinterpret_cast<wl_proxy *>(surface)))
     {
     }
 
@@ -165,6 +167,17 @@ public:
             destroy();
         }
     }
+
+    bool isForSurface(wl_surface *surface) const
+    {
+        // Qt can recreate a wl_surface synchronously and the allocator may
+        // reuse the proxy address. The object id distinguishes that case.
+        return m_surface == surface && m_surfaceId == wl_proxy_get_id(reinterpret_cast<wl_proxy *>(surface));
+    }
+
+private:
+    const wl_surface *const m_surface;
+    const uint32_t m_surfaceId;
 };
 
 WindowEffects::WindowEffects()
@@ -316,10 +329,21 @@ bool WindowEffects::eventFilter(QObject *watched, QEvent *event)
         }
     } else if (event->type() == QEvent::PlatformSurface) {
         auto ps = static_cast<QPlatformSurfaceEvent *>(event);
+        auto window = qobject_cast<QWindow *>(watched);
+        if (!window) {
+            return false;
+        }
+        if (ps->surfaceEventType() == QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed) {
+            // Drop protocol objects while their wl_surface is still valid. The
+            // native surfaceDestroyed signal remains necessary for wl_surface
+            // replacements that don't destroy the QPlatformWindow.
+            resetBlur(window);
+            resetContrast(window);
+            return false;
+        }
         if (ps->surfaceEventType() != QPlatformSurfaceEvent::SurfaceCreated) {
             return false;
         }
-        auto window = static_cast<QWindow *>(watched);
         auto waylandWindow = window->nativeInterface<QNativeInterface::Private::QWaylandWindow>();
         if (!waylandWindow) {
             return false;
@@ -446,17 +470,24 @@ void WindowEffects::installBlur(QWindow *window, bool enable, const QRegion &reg
 {
     wl_surface *surface = surfaceForWindow(window);
     if (!surface) {
+        // Don't retain an effect for a surface that has already gone away.
+        // The requested region remains cached and will be installed when a
+        // new surface is exposed.
+        resetBlur(window);
         return;
     }
     if (m_backgroundEffectManager->isActive()) {
         replaceValue(m_blurs, window, nullptr);
+        if (auto it = m_backgroundEffects.find(window); it != m_backgroundEffects.end() && !it->second->isForSurface(surface)) {
+            m_backgroundEffects.erase(it);
+        }
         if (!m_backgroundEffectManager->supportsBlur) {
             // will be set if/when the capability changes
             return;
         }
         auto &effect = m_backgroundEffects[window];
         if (!effect) {
-            effect = std::make_unique<BackgroundEffect>(m_backgroundEffectManager->get_background_effect(surface));
+            effect = std::make_unique<BackgroundEffect>(m_backgroundEffectManager->get_background_effect(surface), surface);
         }
         wl_region *wlRegion = nullptr;
         if (enable) {
